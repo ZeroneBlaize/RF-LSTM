@@ -1,10 +1,10 @@
-# Data processing & plotting
-pandas
-numpy
-matplotlib
+# Core data processing & plotting
+pandas>=2.0
+numpy>=1.24
+matplotlib>=3.7
 
-# Machine learning
-scikit-learn
+# Machine learning (feature selection + fallback regressor)
+scikit-learn>=1.4
 
-# Deep learning
-tensorflow
+# Optional deep learning backend for --backend lstm (auto falls back to rf if absent)
+# tensorflow>=2.16
