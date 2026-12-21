@@ -1,7 +1,14 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.ruff_cache/
+.mypy_cache/
 .venv/
 venv/
-*.png
+*.egg-info/
+dist/
+build/
 .DS_Store
+
+# Upstream skills installed via npx skills install
+/.agents/skills/humanizer

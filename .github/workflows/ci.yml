@@ -9,16 +9,22 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: '3.12'
       - run: |
-          pip install -r requirements.txt pytest
-          python RF_LSTM_hybrid.py --backend rf --no-plot --json
+          pip install -e ".[dev]"
+          ruff check src tests
+          mypy src tests
           pytest -v
+          rf-lstm-traffic --backend rf --json
+      - name: Check for leaked secrets or raw personal email
+        run: |
+          ! grep -rnE "(ghp_|github_pat_|AKIA|AIza|sk-[A-Za-z0-9]{20,}|sahildeshpande1098|iitbbs\.ac\.in)" src tests README.md

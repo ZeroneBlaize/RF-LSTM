@@ -1,20 +1,8 @@
-#!/usr/bin/env python3
-"""
-Leak-free Hybrid Random Forest Feature Selection + LSTM Traffic Forecasting Pipeline.
-
-Supports:
-- Chronological train/validation split before feature selection & scaling (zero data leakage)
-- Safe target extraction (never crashes if target column is outside top-k RF features)
-- Optional TensorFlow/Keras LSTM backend with Keras 3 Input() layer, plus a clean
-  scikit-learn RandomForest fallback (--backend rf or auto when TF is unavailable)
-- CLI options for custom CSVs, headless plotting, and JSON metrics output
-"""
+"""Leak-free traffic forecasting pipeline with baseline comparisons."""
 
 from __future__ import annotations
 
-import argparse
 import importlib.util
-import json
 from pathlib import Path
 from typing import Any
 
@@ -40,18 +28,20 @@ SAMPLE_DATA: dict[str, list[Any]] = {
 }
 
 
-def load_dataset(csv_path: Path | None = None) -> pd.DataFrame:
+def load_dataset(csv_path: Path | None = None, target_col: str = TARGET_COLUMN) -> pd.DataFrame:
     """Load traffic dataset from CSV or return built-in sample DataFrame."""
     if csv_path is None:
         return pd.DataFrame(SAMPLE_DATA)
     df = pd.read_csv(csv_path)
-    if TARGET_COLUMN not in df.columns:
-        raise ValueError(f"CSV must contain target column '{TARGET_COLUMN}'.")
+    if target_col not in df.columns:
+        raise ValueError(f"CSV must contain target column '{target_col}'.")
     return df
 
 
 def prepare_supervised_frame(df: pd.DataFrame, target_col: str = TARGET_COLUMN) -> pd.DataFrame:
-    """Build next-step supervised dataframe using numeric columns only."""
+    """Build next-step supervised DataFrame using numeric columns only."""
+    if target_col not in df.columns:
+        raise ValueError(f"Dataset missing target column '{target_col}'.")
     work = df.copy()
     work["Target"] = pd.to_numeric(work[target_col], errors="coerce").shift(-1)
     work = work.dropna(subset=["Target"])
@@ -68,15 +58,17 @@ def prepare_supervised_frame(df: pd.DataFrame, target_col: str = TARGET_COLUMN) 
 
 
 def select_top_features(
-    X_train: pd.DataFrame,
+    x_train: pd.DataFrame,
     y_train: pd.Series,
     top_k: int = 4,
     random_state: int = 42,
 ) -> tuple[list[str], pd.Series]:
     """Fit RandomForest strictly on training rows to rank feature importances."""
     rf = RandomForestRegressor(n_estimators=100, random_state=random_state)
-    rf.fit(X_train, y_train)
-    importances = pd.Series(rf.feature_importances_, index=X_train.columns).sort_values(ascending=False)
+    rf.fit(x_train, y_train)
+    importances = pd.Series(
+        rf.feature_importances_, index=x_train.columns
+    ).sort_values(ascending=False)
     k = max(1, min(top_k, len(importances)))
     return importances.index[:k].tolist(), importances
 
@@ -100,6 +92,35 @@ def build_sequences(
     return np.asarray(xs, dtype=np.float32), np.asarray(ys, dtype=np.float32)
 
 
+def evaluate_baselines(
+    targets: np.ndarray,
+    raw_split: int,
+    time_steps: int,
+) -> dict[str, dict[str, Any]]:
+    """Compute leak-free Persistence and Moving Average baselines on validation slice."""
+    seq_split = max(1, raw_split - time_steps)
+    val_start = seq_split + time_steps
+    y_val = targets[val_start:]
+
+    persistence = targets[val_start - 1 : len(targets) - 1]
+    moving_avg = np.array([
+        np.mean(targets[i - time_steps : i]) for i in range(val_start, len(targets))
+    ], dtype=np.float64)
+
+    return {
+        "persistence": {
+            "mae": round(float(mean_absolute_error(y_val, persistence)), 3),
+            "rmse": round(float(root_mean_squared_error(y_val, persistence)), 3),
+            "preds": [round(float(v), 2) for v in persistence],
+        },
+        "moving_average": {
+            "mae": round(float(mean_absolute_error(y_val, moving_avg)), 3),
+            "rmse": round(float(root_mean_squared_error(y_val, moving_avg)), 3),
+            "preds": [round(float(v), 2) for v in moving_avg],
+        },
+    }
+
+
 def run_pipeline(
     df: pd.DataFrame,
     target_col: str = TARGET_COLUMN,
@@ -110,7 +131,7 @@ def run_pipeline(
     backend: str = "auto",
     random_state: int = 42,
 ) -> dict[str, Any]:
-    """Execute leak-free split -> RF selection -> scaling -> LSTM or RF forecast."""
+    """Execute leak-free split -> RF selection -> scaling -> model + baselines."""
     if not (0.5 <= train_ratio < 1.0):
         raise ValueError("train_ratio must be in [0.5, 1.0).")
 
@@ -128,7 +149,6 @@ def run_pipeline(
         random_state=random_state,
     )
 
-    # Fit scalers strictly on the training split to prevent validation leakage.
     x_scaler = MinMaxScaler()
     y_scaler = MinMaxScaler()
 
@@ -147,11 +167,11 @@ def run_pipeline(
         ).ravel(),
     ])
 
-    X_seq, y_seq = build_sequences(x_all_scaled, y_all_scaled, time_steps=time_steps)
+    x_seq, y_seq = build_sequences(x_all_scaled, y_all_scaled, time_steps=time_steps)
     seq_split = max(1, raw_split - time_steps)
-    seq_split = min(seq_split, len(X_seq) - 1)
+    seq_split = min(seq_split, len(x_seq) - 1)
 
-    X_train, X_val = X_seq[:seq_split], X_seq[seq_split:]
+    x_train, x_val = x_seq[:seq_split], x_seq[seq_split:]
     y_train, y_val = y_seq[:seq_split], y_seq[seq_split:]
 
     tf_available = importlib.util.find_spec("tensorflow") is not None
@@ -160,125 +180,114 @@ def run_pipeline(
         chosen = "lstm" if tf_available else "rf"
     if chosen == "lstm" and not tf_available:
         raise RuntimeError(
-            "TensorFlow is not installed. Install tensorflow or run with --backend rf / --backend auto."
+            "TensorFlow is not installed. Install rf-lstm-traffic[lstm] or pass --backend rf."
         )
 
     history_losses: dict[str, list[float]] = {}
     if chosen == "lstm":
         import tensorflow as tf
         from tensorflow.keras import Input, Sequential
-        from tensorflow.keras.layers import Dense, LSTM
+        from tensorflow.keras.layers import LSTM, Dense
 
         tf.keras.utils.set_random_seed(random_state)
         model = Sequential([
-            Input(shape=(X_train.shape[1], X_train.shape[2])),
+            Input(shape=(x_train.shape[1], x_train.shape[2])),
             LSTM(50),
             Dense(1),
         ])
         model.compile(optimizer="adam", loss="mse", metrics=["mae"])
         hist = model.fit(
-            X_train,
+            x_train,
             y_train,
             epochs=epochs,
-            batch_size=min(4, len(X_train)),
-            validation_data=(X_val, y_val),
+            batch_size=min(4, len(x_train)),
+            validation_data=(x_val, y_val),
             verbose=0,
         )
-        preds_scaled = model.predict(X_val, verbose=0).ravel()
+        preds_scaled = model.predict(x_val, verbose=0).ravel()
         history_losses = {
             "loss": [float(v) for v in hist.history.get("loss", [])],
             "val_loss": [float(v) for v in hist.history.get("val_loss", [])],
         }
     else:
         rf_forecaster = RandomForestRegressor(n_estimators=150, random_state=random_state)
-        rf_forecaster.fit(X_train.reshape(len(X_train), -1), y_train)
-        preds_scaled = rf_forecaster.predict(X_val.reshape(len(X_val), -1))
+        rf_forecaster.fit(x_train.reshape(len(x_train), -1), y_train)
+        preds_scaled = rf_forecaster.predict(x_val.reshape(len(x_val), -1))
 
     y_val_inv = y_scaler.inverse_transform(y_val.reshape(-1, 1)).ravel()
     preds_inv = y_scaler.inverse_transform(preds_scaled.reshape(-1, 1)).ravel()
+    raw_targets = sup["Target"].to_numpy(dtype=np.float64)
+    baselines = evaluate_baselines(raw_targets, raw_split=raw_split, time_steps=time_steps)
 
     return {
         "backend": chosen,
         "rows_total": int(len(sup)),
-        "train_sequences": int(len(X_train)),
-        "val_sequences": int(len(X_val)),
+        "train_sequences": int(len(x_train)),
+        "val_sequences": int(len(x_val)),
         "top_features": top_features,
         "feature_importances": {k: round(float(v), 4) for k, v in importances.items()},
         "val_mae": round(float(mean_absolute_error(y_val_inv, preds_inv)), 3),
         "val_rmse": round(float(root_mean_squared_error(y_val_inv, preds_inv)), 3),
+        "baselines": baselines,
         "y_val_actual": [round(float(v), 2) for v in y_val_inv],
         "y_val_pred": [round(float(v), 2) for v in preds_inv],
         "history": history_losses,
     }
 
 
-def save_plot(result: dict[str, Any], plot_out: Path | None, show_plot: bool) -> None:
-    """Save training loss (LSTM) or actual vs predicted validation plot cleanly."""
+def save_benchmark_plot(result: dict[str, Any], plot_out: Path) -> None:
+    """Save side-by-side feature importance & forecast comparison PNG headlessly."""
     import matplotlib
 
-    if not show_plot:
-        matplotlib.use("Agg")
+    matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    plt.figure(figsize=(7, 4))
-    hist = result.get("history") or {}
-    if hist.get("loss"):
-        plt.plot(hist["loss"], label="Train Loss")
-        if hist.get("val_loss"):
-            plt.plot(hist["val_loss"], label="Val Loss")
-        plt.title("LSTM Training & Validation Loss")
-        plt.xlabel("Epoch")
-        plt.ylabel("MSE Loss (Scaled)")
-    else:
-        idx = range(1, len(result["y_val_actual"]) + 1)
-        plt.plot(idx, result["y_val_actual"], marker="o", label="Actual")
-        plt.plot(idx, result["y_val_pred"], marker="s", linestyle="--", label="Predicted")
-        plt.title(f"Validation Forecast ({result['backend'].upper()})")
-        plt.xlabel("Validation Step")
-        plt.ylabel(TARGET_COLUMN)
-    plt.legend()
-    plt.grid(True, alpha=0.35)
-    plt.tight_layout()
-    if plot_out is not None:
-        plot_out.parent.mkdir(parents=True, exist_ok=True)
-        plt.savefig(plot_out, dpi=150)
-    if show_plot:
-        plt.show()
-    plt.close()
+    fig, axes = plt.subplots(1, 2, figsize=(10.5, 4.2))
+    fig.patch.set_facecolor("#fafaf9")
 
+    # Left: RF Feature Importances
+    imp = result["feature_importances"]
+    names = list(imp.keys())[::-1]
+    vals = [imp[k] for k in names]
+    axes[0].barh(names, vals, color="#2e6b5e")
+    axes[0].set_title("RF Feature Importances (Train Split)")
+    axes[0].set_xlabel("Importance")
+    axes[0].grid(axis="x", alpha=0.3)
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description="Hybrid RF Feature Selection + LSTM Traffic Forecasting")
-    ap.add_argument("--csv", type=Path, default=None, help="Optional CSV input with numeric features")
-    ap.add_argument("--target", default=TARGET_COLUMN, help=f"Target column name (default: {TARGET_COLUMN})")
-    ap.add_argument("--top-k", type=int, default=4, help="Number of RF-selected features (default: 4)")
-    ap.add_argument("--time-steps", type=int, default=3, help="Sliding window length (default: 3)")
-    ap.add_argument("--epochs", type=int, default=50, help="Training epochs for LSTM backend")
-    ap.add_argument("--backend", choices=("auto", "lstm", "rf"), default="auto", help="Model backend")
-    ap.add_argument("--plot-out", type=Path, default=None, help="Save plot image to path")
-    ap.add_argument("--no-plot", action="store_true", help="Skip interactive plot display")
-    ap.add_argument("--json", action="store_true", help="Output JSON summary")
-    args = ap.parse_args()
-
-    df = load_dataset(args.csv)
-    result = run_pipeline(
-        df,
-        target_col=args.target,
-        top_k=args.top_k,
-        time_steps=args.time_steps,
-        epochs=args.epochs,
-        backend=args.backend,
+    # Right: Actual vs Model vs Baselines
+    steps = list(range(1, len(result["y_val_actual"]) + 1))
+    axes[1].plot(
+        steps,
+        result["y_val_actual"],
+        marker="o",
+        linewidth=2,
+        color="#141920",
+        label="Actual",
     )
-    if args.plot_out is not None or not args.no_plot:
-        save_plot(result, plot_out=args.plot_out, show_plot=not args.no_plot)
+    axes[1].plot(
+        steps,
+        result["y_val_pred"],
+        marker="s",
+        linestyle="--",
+        color="#c85a32",
+        label=f"{result['backend'].upper()} (RMSE {result['val_rmse']})",
+    )
+    ma = result["baselines"]["moving_average"]
+    axes[1].plot(
+        steps,
+        ma["preds"],
+        marker="^",
+        linestyle=":",
+        color="#4338ca",
+        label=f"Moving Avg (RMSE {ma['rmse']})",
+    )
+    axes[1].set_title("Validation Forecast Comparison")
+    axes[1].set_xlabel("Validation Step")
+    axes[1].set_ylabel(TARGET_COLUMN)
+    axes[1].legend(fontsize=8)
+    axes[1].grid(alpha=0.3)
 
-    if args.json:
-        print(json.dumps(result, indent=2))
-    else:
-        print(f"Backend: {result['backend']} | Top features: {', '.join(result['top_features'])}")
-        print(f"Validation sequences: {result['val_sequences']} | MAE: {result['val_mae']} | RMSE: {result['val_rmse']}")
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+    fig.tight_layout()
+    plot_out.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(plot_out, dpi=160)
+    plt.close(fig)
