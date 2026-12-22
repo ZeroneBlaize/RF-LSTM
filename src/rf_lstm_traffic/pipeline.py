@@ -9,7 +9,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import RandomForestRegressor
-from sklearn.metrics import mean_absolute_error, root_mean_squared_error
+from sklearn.metrics import mean_absolute_error, r2_score, root_mean_squared_error
 from sklearn.preprocessing import MinMaxScaler
 
 TARGET_COLUMN = "Vehicle Count"
@@ -92,6 +92,25 @@ def build_sequences(
     return np.asarray(xs, dtype=np.float32), np.asarray(ys, dtype=np.float32)
 
 
+def compute_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> dict[str, float]:
+    """Compute MAE, RMSE, safe MAPE (%), and R^2 on validation predictions."""
+    mae = float(mean_absolute_error(y_true, y_pred))
+    rmse = float(root_mean_squared_error(y_true, y_pred))
+    nonzero = np.abs(y_true) > 1e-8
+    if np.any(nonzero):
+        rel_err = np.abs((y_true[nonzero] - y_pred[nonzero]) / y_true[nonzero])
+        mape = float(np.mean(rel_err) * 100.0)
+    else:
+        mape = 0.0
+    r2 = float(r2_score(y_true, y_pred)) if len(y_true) >= 2 else 0.0
+    return {
+        "mae": round(mae, 3),
+        "rmse": round(rmse, 3),
+        "mape_pct": round(mape, 2),
+        "r2": round(r2, 4),
+    }
+
+
 def evaluate_baselines(
     targets: np.ndarray,
     raw_split: int,
@@ -109,13 +128,11 @@ def evaluate_baselines(
 
     return {
         "persistence": {
-            "mae": round(float(mean_absolute_error(y_val, persistence)), 3),
-            "rmse": round(float(root_mean_squared_error(y_val, persistence)), 3),
+            **compute_metrics(y_val, persistence),
             "preds": [round(float(v), 2) for v in persistence],
         },
         "moving_average": {
-            "mae": round(float(mean_absolute_error(y_val, moving_avg)), 3),
-            "rmse": round(float(root_mean_squared_error(y_val, moving_avg)), 3),
+            **compute_metrics(y_val, moving_avg),
             "preds": [round(float(v), 2) for v in moving_avg],
         },
     }
@@ -219,20 +236,49 @@ def run_pipeline(
     raw_targets = sup["Target"].to_numpy(dtype=np.float64)
     baselines = evaluate_baselines(raw_targets, raw_split=raw_split, time_steps=time_steps)
 
+    model_metrics = compute_metrics(y_val_inv, preds_inv)
+
     return {
         "backend": chosen,
+        "target_col": target_col,
+        "train_ratio": train_ratio,
+        "time_steps": time_steps,
+        "random_state": random_state,
         "rows_total": int(len(sup)),
         "train_sequences": int(len(x_train)),
         "val_sequences": int(len(x_val)),
         "top_features": top_features,
         "feature_importances": {k: round(float(v), 4) for k, v in importances.items()},
-        "val_mae": round(float(mean_absolute_error(y_val_inv, preds_inv)), 3),
-        "val_rmse": round(float(root_mean_squared_error(y_val_inv, preds_inv)), 3),
+        "val_mae": model_metrics["mae"],
+        "val_rmse": model_metrics["rmse"],
+        "val_mape_pct": model_metrics["mape_pct"],
+        "val_r2": model_metrics["r2"],
         "baselines": baselines,
         "y_val_actual": [round(float(v), 2) for v in y_val_inv],
         "y_val_pred": [round(float(v), 2) for v in preds_inv],
         "history": history_losses,
     }
+
+
+def save_predictions_csv(result: dict[str, Any], csv_out: Path) -> None:
+    """Export validation actuals, predictions, baselines, and residuals to CSV."""
+    actual = result["y_val_actual"]
+    pred = result["y_val_pred"]
+    pers = result["baselines"]["persistence"]["preds"]
+    mavg = result["baselines"]["moving_average"]["preds"]
+    rows = [
+        {
+            "step": i + 1,
+            "actual": actual[i],
+            "predicted": pred[i],
+            "residual": round(float(actual[i] - pred[i]), 3),
+            "persistence": pers[i],
+            "moving_average": mavg[i],
+        }
+        for i in range(len(actual))
+    ]
+    csv_out.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(rows).to_csv(csv_out, index=False)
 
 
 def save_benchmark_plot(result: dict[str, Any], plot_out: Path) -> None:
@@ -283,7 +329,7 @@ def save_benchmark_plot(result: dict[str, Any], plot_out: Path) -> None:
     )
     axes[1].set_title("Validation Forecast Comparison")
     axes[1].set_xlabel("Validation Step")
-    axes[1].set_ylabel(TARGET_COLUMN)
+    axes[1].set_ylabel(str(result.get("target_col", TARGET_COLUMN)))
     axes[1].legend(fontsize=8)
     axes[1].grid(alpha=0.3)
 
