@@ -1,8 +1,14 @@
+![rf-lstm-traffic social banner](docs/figures/social-preview.png)
+
 # rf-lstm-traffic
 
 Leak-free hybrid **Random Forest** feature selection + **LSTM / Random Forest** traffic forecasting packaged as a typed Python library (`pyproject.toml`, `src/rf_lstm_traffic/`).
 
 ![rf-lstm-traffic benchmark comparison](docs/figures/benchmark.png)
+
+*Color encoding: neutral charcoal encodes the single-series feature-importance bars; Okabe-Ito hues plus distinct marker shapes/line styles distinguish Actual, RF, and Moving Average forecasts (`n=4` validation steps, built-in sample).*
+
+Sample CLI outputs: [`docs/examples/sample_predictions.csv`](docs/examples/sample_predictions.csv) · [`docs/examples/sample_report.json`](docs/examples/sample_report.json)
 
 ## Key Features
 - **Zero data leakage:** Splits chronologically *before* fitting `RandomForestRegressor` importances and `MinMaxScaler`.

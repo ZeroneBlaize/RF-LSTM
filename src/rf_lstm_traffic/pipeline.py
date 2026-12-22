@@ -282,41 +282,55 @@ def save_predictions_csv(result: dict[str, Any], csv_out: Path) -> None:
 
 
 def save_benchmark_plot(result: dict[str, Any], plot_out: Path) -> None:
-    """Save side-by-side feature importance & forecast comparison PNG headlessly."""
+    """Save side-by-side importance & forecast PNG (colorblind-safe Okabe-Ito)."""
     import matplotlib
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
+    from matplotlib.ticker import MaxNLocator
 
     fig, axes = plt.subplots(1, 2, figsize=(10.5, 4.2))
-    fig.patch.set_facecolor("#fafaf9")
+    fig.patch.set_facecolor("#fafafa")
+    for ax in axes:
+        ax.set_facecolor("#ffffff")
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+        ax.spines["left"].set_color("#d4d4d8")
+        ax.spines["bottom"].set_color("#d4d4d8")
 
-    # Left: RF Feature Importances
+    # Left: single-series bar chart — neutral charcoal ink (no unnecessary color)
     imp = result["feature_importances"]
     names = list(imp.keys())[::-1]
     vals = [imp[k] for k in names]
-    axes[0].barh(names, vals, color="#2e6b5e")
-    axes[0].set_title("RF Feature Importances (Train Split)")
-    axes[0].set_xlabel("Importance")
-    axes[0].grid(axis="x", alpha=0.3)
+    axes[0].barh(names, vals, color="#27272a", height=0.62)
+    axes[0].set_title("RF Feature Importances (Train Split)", fontsize=11, fontweight="bold")
+    axes[0].set_xlabel("Relative Importance (sum = 1.0)")
+    axes[0].set_xlim(0, max(vals) * 1.15 if vals else 1.0)
+    axes[0].grid(axis="x", color="#e4e4e7", linewidth=0.8)
+    axes[0].set_axisbelow(True)
 
-    # Right: Actual vs Model vs Baselines
+    # Right: multi-series forecast — Okabe-Ito hues + redundant marker/dash encodings
     steps = list(range(1, len(result["y_val_actual"]) + 1))
     axes[1].plot(
         steps,
         result["y_val_actual"],
         marker="o",
-        linewidth=2,
-        color="#141920",
+        linewidth=2.0,
+        color="#18181b",
         label="Actual",
+    )
+    rf_label = (
+        f"{result['backend'].upper()} (RMSE {result['val_rmse']}, "
+        f"R² {result.get('val_r2', 'n/a')})"
     )
     axes[1].plot(
         steps,
         result["y_val_pred"],
         marker="s",
         linestyle="--",
-        color="#c85a32",
-        label=f"{result['backend'].upper()} (RMSE {result['val_rmse']})",
+        linewidth=1.8,
+        color="#d55e00",
+        label=rf_label,
     )
     ma = result["baselines"]["moving_average"]
     axes[1].plot(
@@ -324,14 +338,17 @@ def save_benchmark_plot(result: dict[str, Any], plot_out: Path) -> None:
         ma["preds"],
         marker="^",
         linestyle=":",
-        color="#4338ca",
+        linewidth=1.8,
+        color="#0072b2",
         label=f"Moving Avg (RMSE {ma['rmse']})",
     )
-    axes[1].set_title("Validation Forecast Comparison")
+    axes[1].set_title(f"Validation Forecast (n={len(steps)} steps)", fontsize=11, fontweight="bold")
     axes[1].set_xlabel("Validation Step")
     axes[1].set_ylabel(str(result.get("target_col", TARGET_COLUMN)))
-    axes[1].legend(fontsize=8)
-    axes[1].grid(alpha=0.3)
+    axes[1].xaxis.set_major_locator(MaxNLocator(integer=True))
+    axes[1].legend(fontsize=8, frameon=True, edgecolor="#e4e4e7")
+    axes[1].grid(color="#e4e4e7", linewidth=0.8)
+    axes[1].set_axisbelow(True)
 
     fig.tight_layout()
     plot_out.parent.mkdir(parents=True, exist_ok=True)
